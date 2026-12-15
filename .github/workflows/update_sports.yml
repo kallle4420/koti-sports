@@ -1,0 +1,103 @@
+name: Päivitä urheiludata
+
+# Ajetaan tässä julkisessa repossa (Actions-minuutit ilmaisia); valmis sports_data.json päivitetään salaiseen
+# gistiin, josta Koti-sovellus lukee sen ilman tokenia. Salaisuudet: ODDS_API_KEY, GIST_TOKEN (Gists: read and write)
+# ja GIST_ID. Salaisuudet eivät näy lokeissa eivätkä forkkien ajoissa.
+on:
+  schedule:
+    # Karli: klo 1 ja 13 Suomen aikaa (talviaika UTC+2; kesäaikana ajo on klo 2 ja 14).
+    # Tulokset (vain päättyneet) + sarjataulukot + 14 pv ohjelma; koko kauden ohjelma kerran viikossa.
+    - cron: "0 23 * * *"
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+    inputs:
+      leagues:
+        description: "Vain nämä sarjat välilyönnein (tyhjä = kaikki), esim. liiga nhl"
+        required: false
+        default: ""
+      full:
+        description: "Hae koko kauden otteluohjelma nyt"
+        type: boolean
+        required: false
+        default: false
+      dry:
+        description: "Kokeiluajo: ei päivitetä gistiä"
+        type: boolean
+        required: false
+        default: false
+      probe:
+        description: "Tulosta lähteiden vastauksia (vianetsintä)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  actions: write  # ajastuksen pito päällä (alla)
+
+concurrency:
+  group: update-sports
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GIST_ID: ${{ secrets.GIST_ID }}
+      GIST_TOKEN: ${{ secrets.GIST_TOKEN }}
+      DATA: ${{ github.workspace }}/out/sports_data.json
+    steps:
+      - uses: actions/checkout@v4
+
+      # GitHub poistaa julkisen repon ajastetut työnkulut käytöstä 60 päivän hiljaisuuden jälkeen.
+      # Uudelleen käyttöön kytkeminen kerran ajossa pitää ajastuksen päällä.
+      - name: Pidä ajastus päällä
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/update_sports.yml/enable"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Nykyinen tiedosto gististä
+        run: |
+          mkdir -p out
+          test -n "$GIST_ID" && test -n "$GIST_TOKEN" || { echo "::error::GIST_ID tai GIST_TOKEN puuttuu"; exit 1; }
+          curl -fsS -H "Authorization: Bearer $GIST_TOKEN" -H "Accept: application/vnd.github+json" "https://api.github.com/gists/$GIST_ID" -o out/gist.json
+          # Yli 1 Mt:n tiedoston sisältö on gist-rajapinnassa katkaistu (truncated): haetaan silloin raw_url-osoitteesta.
+          python - <<'PY'
+          import json, os, urllib.request
+          f = json.load(open("out/gist.json"))["files"].get("sports_data.json") or {}
+          text = f.get("content") or ""
+          if f.get("truncated") and f.get("raw_url"):
+              req = urllib.request.Request(f["raw_url"], headers={"Authorization": "Bearer " + os.environ["GIST_TOKEN"]})
+              text = urllib.request.urlopen(req, timeout=60).read().decode("utf-8")
+              print("Edellinen syöte haettu raw_url-osoitteesta (%d kt)" % (len(text) // 1024))
+          open(os.environ["DATA"], "w").write(text)
+          PY
+          # Tyhjä tai keskeneräinen tiedosto: aloitetaan alusta.
+          python -c "import json; json.load(open('$DATA'))" 2>/dev/null || rm -f "$DATA"
+          sha256sum "$DATA" 2>/dev/null > out/before.sha || true
+
+      - name: Hae otteluohjelmat, tulokset ja sarjataulukot
+        env:
+          ODDS_API_KEY: ${{ secrets.ODDS_API_KEY }}
+          SPORTS_OUT: ${{ github.workspace }}/out/sports_data.json
+          SPORTS_FULL: ${{ github.event.inputs.full == 'true' && '1' || '' }}
+          SPORTS_PROBE: ${{ github.event.inputs.probe == 'true' && '1' || '' }}
+        run: python tools/sports/update_sports.py ${{ github.event.inputs.leagues }}
+
+      - name: Päivitä gist, jos tieto muuttui
+        if: github.event.inputs.dry != 'true'
+        run: |
+          if [ -s out/before.sha ] && sha256sum -c --status out/before.sha; then echo "Ei muutoksia."; exit 0; fi
+          python -c "import json; print(json.dumps({'files': {'sports_data.json': {'content': open('$DATA').read()}}}))" > out/patch.json
+          for i in 1 2 3; do
+            curl -fsS -X PATCH -H "Authorization: Bearer $GIST_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/gists/$GIST_ID" --data-binary @out/patch.json -o /dev/null && { echo "Gist päivitetty."; exit 0; }
+            sleep $((i * 5))
+          done
+          exit 1
