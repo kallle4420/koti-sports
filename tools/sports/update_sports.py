@@ -179,6 +179,16 @@ def now_utc():
     return dt.datetime.now(dt.timezone.utc)
 
 
+def alts(name, *cands):
+    """Lyhenteet ja lyhyet nimet kanavahakuun (1.3.1): esim. "MUN", "Man United". Ei tyhjiä eikä koko nimeä."""
+    out = []
+    for c in cands:
+        c = (c or "").strip()
+        if c and c.lower() != (name or "").lower() and c not in out:
+            out.append(c)
+    return out or None
+
+
 def game(gid, start, home, away, tm, **extra):
     g = {"id": str(gid), "commence_time": iso(start),
          "home_team_id": tm.resolve(home) if home else "", "home_team_name": home or "",
@@ -358,15 +368,18 @@ def espn_games(events, tm, event_sport):
                 away = c
         if not home or not away:
             continue
-        hn = (home.get("team") or {}).get("displayName", "")
-        an = (away.get("team") or {}).get("displayName", "")
+        ht, at = home.get("team") or {}, away.get("team") or {}
+        hn = ht.get("displayName", "")
+        an = at.get("displayName", "")
+        ha = alts(hn, ht.get("shortDisplayName"), ht.get("abbreviation"))
+        aa = alts(an, at.get("shortDisplayName"), at.get("abbreviation"))
         vt = venue_text(comp.get("venue"))
         stage = espn_stage(e, comp)
         if status == "final":
             results.append(game(e.get("id"), e.get("date"), hn, an, tm, home_score=score_of(home),
-                                away_score=score_of(away), venue=vt, status="final", stage=stage))
+                                away_score=score_of(away), venue=vt, status="final", stage=stage, home_alt=ha, away_alt=aa))
         else:
-            upcoming.append(game(e.get("id"), e.get("date"), hn, an, tm, venue=vt, status=status, stage=stage))
+            upcoming.append(game(e.get("id"), e.get("date"), hn, an, tm, venue=vt, status=status, stage=stage, home_alt=ha, away_alt=aa))
     return upcoming, results
 
 
@@ -379,16 +392,20 @@ def euroleague_games(comp, tm):
         start = iso(g.get("utcDate")) or iso(g.get("date"))
         if not start:
             continue
-        hn = ((g.get("local") or {}).get("club") or {}).get("name", "")
-        an = ((g.get("road") or {}).get("club") or {}).get("name", "")
+        hc = (g.get("local") or {}).get("club") or {}
+        ac = (g.get("road") or {}).get("club") or {}
+        hn, an = hc.get("name", ""), ac.get("name", "")
+        ha = alts(hn, hc.get("abbreviatedName"), hc.get("tvCode"))
+        aa = alts(an, ac.get("abbreviatedName"), ac.get("tvCode"))
         venue = (g.get("venue") or {}).get("name")
         ph = g.get("phaseType") or {}
         stage = (ph.get("name") or ph.get("code")) if ph.get("code") not in (None, "", "RS") else None
         if g.get("played"):
             results.append(game(g.get("gameCode") or g.get("id"), start, hn, an, tm, home_score=num((g.get("local") or {}).get("score")),
-                                away_score=num((g.get("road") or {}).get("score")), venue=venue, status="final", round=g.get("round"), stage=stage))
+                                away_score=num((g.get("road") or {}).get("score")), venue=venue, status="final", round=g.get("round"), stage=stage, home_alt=ha, away_alt=aa))
         else:
-            upcoming.append(game(g.get("gameCode") or g.get("id"), start, hn, an, tm, venue=venue, status="scheduled", round=g.get("round"), stage=stage))
+            upcoming.append(game(g.get("gameCode") or g.get("id"), start, hn, an, tm, venue=venue, status="scheduled", round=g.get("round"), stage=stage,
+                                 home_alt=ha, away_alt=aa))
     return upcoming, results
 
 
