@@ -5,7 +5,7 @@ sports_data.json, joka julkaistaan salaiseen gistiin. Koti-sovellus lukee sen (y
 sovelluksessa). Ajastus: .github/workflows/update_sports.yml (julkinen repo, jotta Actions-minuutit ovat ilmaisia).
 
 Lähteet (kaikki ilmaisia), päätetty 2026-12-14:
-  - Otteluohjelma ja paikat itse: ESPN scoreboard, Euroliigan api-live.euroleague.net ja liiga.fi/api/v2/games.
+  - Otteluohjelma ja paikat itse: ESPN scoreboard, Euroliigan api-live.euroleague.net, liiga.fi/api/v2/games ja Korisliiga basket.fi:n tilastopalvelusta.
     Koko kauden ohjelma kerran viikossa (full_schedule_at); muissa ajoissa vain tuloksettomien otteluiden tulokset.
   - Tulokset VAIN päättyneistä otteluista (ei keskeneräisiä) ja sarjataulukot samassa ajossa klo 1 ja 13 (Suomen aikaa).
   - The Odds API (/v4/sports/{key}/events, ilmainen) vain varalle, jos oma lähde ei anna sarjan ohjelmaa.
@@ -40,6 +40,7 @@ LEAGUES = {
     "liiga": ("Liiga", "hockey", "icehockey_liiga", None, "liiga"),
     "nhl": ("NHL", "hockey", "icehockey_nhl", "hockey/nhl", None),
     "euroleague": ("Euroliiga", "basketball", "basketball_euroleague", None, "E"),
+    "korisliiga": ("Korisliiga", "basketball", None, None, "korisliiga"),
     "nba": ("NBA", "basketball", "basketball_nba", "basketball/nba", None),
     "wnba": ("WNBA", "basketball", "basketball_wnba", "basketball/wnba", None),
     "ncaab": ("NCAA-koripallo", "basketball", "basketball_ncaab", "basketball/mens-college-basketball", None),
@@ -516,6 +517,74 @@ def euroleague(comp, tm):
     return standings
 
 
+# ---------------- Korisliiga (basket.fi:n tilastopalvelu) ----------------
+# Sama rajapinta, jota basket.fi:n omat tilastosivut käyttävät (Sportradar-data). Kausi valitaan AINA päivämäärästä:
+# kausi, jonka start_date <= tänään <= end_date (esim. 2026-07-01 – 2027-06-30 = 2026–27).
+KL_BASE = "https://basket.fi/wp-json/basket/v1/pena-api/api/v1/competitions/f874dc00-e92f-5090-beb3-e47826cda185"
+_KL_SEASON = {}
+
+
+def korisliiga_season():
+    if "id" not in _KL_SEASON:
+        today = now_utc().date().isoformat()
+        seasons = [x for x in (get_json(f"{KL_BASE}/seasons") or {}).get("seasons") or [] if not x.get("deleted_at")]
+        cur = [x for x in seasons if (x.get("start_date") or "9") <= today <= (x.get("end_date") or "0")]
+        if not cur:  # kausien välissä: viimeisin alkanut
+            cur = sorted([x for x in seasons if (x.get("start_date") or "9") <= today], key=lambda x: x["start_date"], reverse=True)[:1]
+        if not cur:
+            raise RuntimeError("Korisliigan kautta ei löytynyt")
+        _KL_SEASON["id"], _KL_SEASON["name"] = cur[0]["season_public_id"], cur[0].get("season_name")
+        print(f"    Korisliiga: kausi {_KL_SEASON['name']}", flush=True)
+    return _KL_SEASON["id"]
+
+
+def korisliiga(tm):
+    rows = (get_json(f"{KL_BASE}/seasons/{korisliiga_season()}/standings") or {}).get("standings") or []
+    # Vain ensimmäinen vaihe (runkosarja), jos niitä on useita.
+    first = min([r.get("group_sort_order") or 0 for r in rows] or [0])
+    standings = []
+    for i, t in enumerate(sorted([r for r in rows if (r.get("group_sort_order") or 0) == first], key=lambda x: x.get("position") or 99)):
+        w, l = num(t.get("wins"), 0), num(t.get("losses"), 0)
+        gs, gl = num(t.get("goals_scored")), num(t.get("goals_lost"))
+        standings.append(standing(t.get("position") or i + 1, tm, t.get("team_name_fi") or t.get("team_name_en") or "", num(t.get("games"), w + l),
+                                  w, l, num(t.get("points")), gs - gl if gs is not None and gl is not None else None,
+                                  win_pct=num(t.get("win_percentage"))))
+    return standings
+
+
+def korisliiga_games(tm):
+    data = (get_json(f"{KL_BASE}/seasons/{korisliiga_season()}/games") or {}).get("games") or []
+    upcoming, results = [], []
+    for g in data:
+        start = iso(g.get("time"))
+        if not start or g.get("deleted_at"):
+            continue
+        hn, an = g.get("team_a_name_fi") or g.get("team_a_name_en") or "", g.get("team_b_name_fi") or g.get("team_b_name_en") or ""
+        venue = g.get("arena_name_fi") or g.get("arena_name_en")
+        stage = None if g.get("phase") in (None, "", "regular") else (g.get("group_name_fi") or g.get("group_pool_name_fi") or "Pudotuspelit")
+        if g.get("status") == "CONFIRMED" and g.get("score_a") is not None:
+            results.append(game(g.get("game_public_id"), start, hn, an, tm, home_score=num(g.get("score_a")), away_score=num(g.get("score_b")),
+                                venue=venue, status="final", stage=stage))
+        else:
+            upcoming.append(game(g.get("game_public_id"), start, hn, an, tm, venue=venue, status="scheduled", stage=stage))
+    return upcoming, results
+
+
+def korisliiga_leaders(tm):
+    """Korisliigan pörssit: pisteet, syötöt ja levypallot ottelua kohden. Vain tilastoihin kelpuutetut pelaajat
+    (qualified_points/_ass/_rt: basket.fi:n oma raja), ettei 1–3 ottelun pelaaja nouse kärkeen."""
+    players = (get_json(f"{KL_BASE}/seasons/{korisliiga_season()}/statistics/players") or {}).get("players") or []
+    items = {"points": [], "assists": [], "rebounds": []}
+    for p in players:
+        n = " ".join(x for x in (p.get("first_name"), p.get("last_name")) if x)
+        t = p.get("team_name_fi") or p.get("team_name_en") or ""
+        for key, k in (("points", "avg_points"), ("assists", "avg_ass"), ("rebounds", "avg_rt")):
+            v = num(p.get(k))
+            if n and v is not None and p.get("qualified_" + k[4:]) is not False:
+                items[key].append((n, t, v, f"{v:.1f}"))
+    return [r for r in (leader_list(k, items[k], tm) for k in ("points", "assists", "rebounds")) if r]
+
+
 # ---------------- Liiga ----------------
 
 def liiga(tm):
@@ -542,7 +611,7 @@ def liiga(tm):
 # Haetaan jokaisessa ajossa (klo 1 ja 13) sarjataulukon kanssa. TOP 5 joka kategoriaan.
 LEADER_CATS = {"hockey": ["points", "goals"], "basketball": ["points", "assists", "rebounds"], "soccer": ["points", "goals"]}
 LEADER_TITLES = {"points": "Pistepörssi", "goals": "Maalipörssi", "assists": "Syöttöpörssi", "rebounds": "Levypallopörssi"}
-LEADER_IDS = {"liiga", "nhl", "nba", "euroleague"}  # + kaikki jalkapallosarjat
+LEADER_IDS = {"liiga", "nhl", "nba", "euroleague", "korisliiga"}  # + kaikki jalkapallosarjat
 TOP = 5
 PROBE = os.environ.get("SPORTS_PROBE") == "1"
 
@@ -798,6 +867,8 @@ def build_league(lid, prev, full):
             standings = liiga(tm); sources.append("liiga.fi")
         elif special in ("E", "U"):
             standings = euroleague(special, tm); sources.append("euroleague")
+        elif special == "korisliiga":
+            standings = korisliiga(tm); sources.append("basket.fi")
         elif espn and not event_sport:
             standings = espn_standings(espn, sport, tm); sources.append("espn")
     except Exception as e:  # noqa: BLE001
@@ -811,10 +882,11 @@ def build_league(lid, prev, full):
                and ts(g) >= (now - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")]
     upcoming, results, own_ok = None, [], False
     try:
-        if special in ("liiga", "E", "U"):
+        if special in ("liiga", "E", "U", "korisliiga"):
             if full or pending or not prev_sched:
-                upcoming, results = liiga_games(tm) if special == "liiga" else euroleague_games(special, tm)
-                own_ok = True; sources.append("liiga.fi-games" if special == "liiga" else "euroleague-games")
+                upcoming, results = liiga_games(tm) if special == "liiga" else korisliiga_games(tm) if special == "korisliiga" \
+                    else euroleague_games(special, tm)
+                own_ok = True; sources.append({"liiga": "liiga.fi-games", "korisliiga": "basket.fi-games"}.get(special, "euroleague-games"))
         elif espn:
             many = espn.startswith(("basketball/mens-college", "football/college"))
             day0 = (now - dt.timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -883,6 +955,7 @@ def build_league(lid, prev, full):
         leaders = []
         try:
             leaders = liiga_leaders(tm) if special == "liiga" else euroleague_leaders(special, tm) if special in ("E", "U") \
+                else korisliiga_leaders(tm) if special == "korisliiga" \
                 else espn_leaders(espn, sport, tm) if espn else []
         except Exception as e:  # noqa: BLE001
             errors.append(f"leaders: {e}")
