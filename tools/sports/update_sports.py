@@ -609,9 +609,12 @@ def liiga(tm):
 
 # ---------------- pörssit (1.2.4) ----------------
 # Haetaan jokaisessa ajossa (klo 1 ja 13) sarjataulukon kanssa. TOP 5 joka kategoriaan.
-LEADER_CATS = {"hockey": ["points", "goals"], "basketball": ["points", "assists", "rebounds"], "soccer": ["points", "goals"]}
-LEADER_TITLES = {"points": "Pistepörssi", "goals": "Maalipörssi", "assists": "Syöttöpörssi", "rebounds": "Levypallopörssi"}
-LEADER_IDS = {"liiga", "nhl", "nba", "euroleague", "korisliiga"}  # + kaikki jalkapallosarjat
+LEADER_CATS = {"hockey": ["points", "goals", "assists"], "basketball": ["points", "assists", "rebounds"], "soccer": ["points", "goals", "assists"]}
+LEADER_TITLES = {"points": "Pistepörssi", "goals": "Maalipörssi", "assists": "Syöttöpörssi", "rebounds": "Levypallopörssi",
+                 "steals": "Riistot", "blocks": "Torjunnat", "plusminus": "Plus/miinus", "savepct": "Torjunta-%",
+                 "passing": "Heitot, jaardit", "rushing": "Juoksut, jaardit", "receiving": "Kopit, jaardit",
+                 "touchdowns": "Touchdownit", "sacks": "Säkitykset"}
+LEADER_IDS = {"liiga", "nhl", "nba", "wnba", "nfl", "ncaaf", "euroleague", "korisliiga"}  # + kaikki jalkapallosarjat
 TOP = 5
 PROBE = os.environ.get("SPORTS_PROBE") == "1"
 
@@ -732,8 +735,40 @@ def short_val(d):
     return m[-1] if m and ":" in (d or "") else d
 
 
-def espn_leaders(path, sport, tm):
+# ESPN:n verkkosivun pörssit: kaikki kategoriat nimineen ja joukkueineen yhdellä haulla (jalkapallolla tätä ei ole).
+SITE_CATS = {
+    "hockey": [("points", "points"), ("goals", "goals"), ("assists", "assists"), ("plusminus", "plusMinus"), ("savepct", "savePct")],
+    "basketball": [("points", "pointsPerGame"), ("assists", "assistsPerGame"), ("rebounds", "reboundsPerGame"),
+                   ("steals", "stealsPerGame"), ("blocks", "blocksPerGame")],
+    "football": [("passing", "passingYards"), ("rushing", "rushingYards"), ("receiving", "receivingYards"),
+                 ("touchdowns", "totalTouchdowns"), ("sacks", "sacks")],
+}
+
+
+def espn_site_leaders(path, sport, tm):
+    try:
+        j = get_json(f"https://site.api.espn.com/apis/site/v3/sports/{path}/leaders", {"limit": TOP}) or {}
+    except Exception as e:  # noqa: BLE001
+        probe(f"{path} site leaders", str(e))
+        return []
+    by = {c.get("name"): c for c in (j.get("leaders") or {}).get("categories") or []}
     out = []
+    for key, name in SITE_CATS[sport]:
+        items = []
+        for e in (by.get(name) or {}).get("leaders") or []:
+            _, a, t, v, d = espn_entry(e)
+            if disp(a):
+                items.append((disp(a), disp(t), v, d))
+        r = leader_list(key, items, tm)
+        if r:
+            out.append(r)
+    return out
+
+
+def espn_leaders(path, sport, tm):
+    out = espn_site_leaders(path, sport, tm) if sport in SITE_CATS else []
+    if out or sport not in LEADER_CATS:
+        return out
     cats = espn_leaders_raw(path, 100 if sport == "soccer" else TOP)
     if not cats:
         return out
@@ -787,7 +822,7 @@ def liiga_leaders(tm):
         if isinstance(j, list) and j:
             players = j
             break
-    items = {"points": [], "goals": []}
+    items = {"points": [], "goals": [], "assists": []}
     for p in players:
         n = p.get("fullName") or " ".join(x for x in (p.get("firstName"), p.get("lastName")) if x) or p.get("name") or ""
         tt = p.get("team")
@@ -799,7 +834,8 @@ def liiga_leaders(tm):
         if n:
             items["points"].append((n.title() if n.isupper() else n, t, pts, str(pts)))
             items["goals"].append((n.title() if n.isupper() else n, t, g, str(g)))
-    return [r for r in (leader_list(k, items[k], tm) for k in ("points", "goals")) if r]
+            items["assists"].append((n.title() if n.isupper() else n, t, a, str(a)))
+    return [r for r in (leader_list(k, items[k], tm) for k in ("points", "goals", "assists")) if r]
 
 
 def euroleague_leaders(comp, tm):
