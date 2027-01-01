@@ -27,6 +27,7 @@ import urllib.request
 
 FULL_DAYS = 300     # koko kausi: näin pitkälle (haku loppuu, kun viikkoja on peräkkäin tyhjänä)
 FULL_EVERY = 7      # päivää koko kauden ohjelman hakujen välillä
+NEAR_DAYS = 3       # kevyessä ajossa tarkistettavat lähipäivät (siirretyt ottelut)
 RESULT_DAYS = 330   # koko kauden tulokset (joukkuesivu näyttää kauden ensimmäisestä ottelusta alkaen)
 
 # Workflow antaa polun (SPORTS_OUT, gistin nykyinen sisältö); oletus skriptin vieressä (paikallinen ajo).
@@ -128,8 +129,9 @@ class TeamMap:
             return s
         # Paras sanapäällekkäisyys jo tunnettuihin (esim. "Manchester City" ~ "Man City" ei, mutta "Tappara Tampere" ~ "Tappara").
         # Yksiselitteinen paras sanapäällekkäisyys tunnettuihin ("Tappara Tampere" ~ "Tappara"); tasapelissä ei arvata.
+        # Toisen nimen erottavien sanojen on sisällyttävä toiseen: yksi yhteinen sana ei riitä (Manchester City ≠ Manchester United).
         tk = tokens(name)
-        scored = sorted(((len(tk & tokens(disp)), tid) for tid, disp in self.known.items()), reverse=True)
+        scored = sorted(((len(tk & td), tid) for tid, td in ((i, tokens(d)) for i, d in self.known.items()) if tk <= td or td <= tk), reverse=True)
         if scored and scored[0][0] >= 1 and (len(scored) == 1 or scored[0][0] > scored[1][0]):
             return scored[0][1]
         if add:
@@ -909,6 +911,11 @@ def build_league(lid, prev, full):
             standings = espn_standings(espn, sport, tm); sources.append("espn")
     except Exception as e:  # noqa: BLE001
         errors.append(f"standings: {e}")
+    if not standings:
+        # Taulukkoa ei saatu: edellisen taulukon nimet pitävät joukkueiden tunnisteet samoina.
+        for r in prev.get("standings") or []:
+            if r.get("team_id") and r.get("team_name"):
+                tm.known.setdefault(r["team_id"], r["team_name"])
 
     # 2) Otteluohjelma ja paikat haetaan koko kaudeksi kerran viikossa (full). Muissa ajoissa (klo 1 ja 13) haetaan
     #    VAIN niiden otteluiden tulokset, jotka ovat alkaneet eikä niillä vielä ole tulosta (mahdollisimman kevyt).
@@ -938,7 +945,7 @@ def build_league(lid, prev, full):
                     events += [x for x in espn_team_schedule(espn) if x.get("id") not in known]
                 upcoming, results = espn_games(events, tm, event_sport); own_ok = True
                 sources.append("espn-full")
-            elif pending:
+            elif pending or not (many or event_sport):
                 # ESPN:n päivämäärät ovat USA:n itärannikon aikaa: haetaan ottelun ET-päivä.
                 et = dt.timezone(dt.timedelta(hours=-5))
                 days = sorted({dt.datetime.fromisoformat(ts(g).replace("Z", "+00:00")).astimezone(et).date() for g in pending})
@@ -946,6 +953,14 @@ def build_league(lid, prev, full):
                 for dday in days:
                     d0 = dt.datetime(dday.year, dday.month, dday.day, tzinfo=dt.timezone.utc)
                     events += espn_events(espn, d0, d0 + dt.timedelta(days=1))
+                if not (many or event_sport):
+                    # Lähipäivien siirretyt ottelut heti, ei vasta viikon päästä koko haussa.
+                    try:
+                        seen = {x.get("id") for x in events}
+                        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+                        events += [x for x in espn_events(espn, today, today + dt.timedelta(days=NEAR_DAYS)) if x.get("id") not in seen]
+                    except Exception as e:  # noqa: BLE001
+                        errors.append(f"near: {e}")
                 upcoming, results = espn_games(events, tm, event_sport); own_ok = True
                 sources.append(f"espn-tulokset({len(days)} pv)")
     except Exception as e:  # noqa: BLE001
@@ -962,7 +977,11 @@ def build_league(lid, prev, full):
         try:
             odds = odds_schedule(odds_key, tm)
             if odds:
-                upcoming = odds; sources.append("the-odds-api")
+                # Oma haku epäonnistui: aiempi ohjelma säilyy, ja varalähteestä lisätään vain siitä puuttuvat ottelut.
+                upcoming = [g for g in prev_sched if ts(g) >= now_s[:10]]
+                have = {(g.get("home_team_id"), g.get("away_team_id"), ts(g)[:10]) for g in upcoming}
+                upcoming += [g for g in odds if (g["home_team_id"], g["away_team_id"], ts(g)[:10]) not in have]
+                sources.append("the-odds-api")
         except Exception as e:  # noqa: BLE001
             errors.append(f"odds: {e}")
     if not upcoming:
@@ -1035,16 +1054,21 @@ def main():
             leagues[lid] = build_league(lid, prev.get(lid), full)
         except Exception as e:  # noqa: BLE001  (ei koskaan kaada koko ajoa)
             leagues[lid] = dict(prev.get(lid) or {"name": LEAGUES[lid][0], "sport": LEAGUES[lid][1], "schedule": [], "standings": []})
-            leagues[lid]["errors"] = [str(e)]
+            leagues[lid]["errors"] = [f"schedule: {e}"]
         e = leagues[lid]
         print(f"{lid:11s} ohjelma {len(e.get('schedule', [])):4d}  tulokset {len(e.get('results', [])):3d}  taulukko {len(e.get('standings', [])):3d}  "
               f"{'+'.join(e.get('sources', []))} {('VIRHE ' + '; '.join(e['errors'])) if e.get('errors') else ''}", flush=True)
         for b in e.get("leaders") or []:
             print(f"    {b['title']}: " + ", ".join(f"{r['name']} ({r.get('team_name', '')}) {r['value']}" for r in b["rows"]), flush=True)
     data = {"updated_at": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ"), "leagues": leagues,
-            "full_schedule_at": now_utc().strftime("%Y-%m-%dT%H:%M:%SZ") if full and not only else prev_full}
+            "full_schedule_at": prev_full}
+    if full and not only:
+        # Jos jonkin sarjan ohjelma jäi saamatta, koko haku tehdään uudelleen jo vuorokauden päästä eikä vasta viikon.
+        failed = [i for i, e in leagues.items() if any(x.startswith("schedule") for x in e.get("errors") or [])]
+        at = now_utc() - dt.timedelta(days=FULL_EVERY - 1 if failed else 0)
+        data["full_schedule_at"] = at.strftime("%Y-%m-%dT%H:%M:%SZ")
     # Kirjoitetaan vain, jos sisältö muuttui (updated_at ei yksin aiheuta committia).
-    if prev and json.dumps(prev, sort_keys=True) == json.dumps(leagues, sort_keys=True):
+    if prev and data["full_schedule_at"] == prev_full and json.dumps(prev, sort_keys=True) == json.dumps(leagues, sort_keys=True):
         print("Ei muutoksia.")
         return
     with open(OUT, "w", encoding="utf-8") as f:
