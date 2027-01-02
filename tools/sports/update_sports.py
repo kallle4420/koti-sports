@@ -8,6 +8,8 @@ Lähteet (kaikki ilmaisia), päätetty 2026-12-14:
   - Otteluohjelma ja paikat itse: ESPN scoreboard, Euroliigan api-live.euroleague.net, liiga.fi/api/v2/games ja Korisliiga basket.fi:n tilastopalvelusta.
     Koko kauden ohjelma kerran viikossa (full_schedule_at); muissa ajoissa vain tuloksettomien otteluiden tulokset.
   - Tulokset VAIN päättyneistä otteluista (ei keskeneräisiä) ja sarjataulukot samassa ajossa klo 1 ja 13 (Suomen aikaa).
+  - ONE Championship: virallinen kalenterisyöte (calendar.onefc.com, ICS), kaikki tapahtumat. Ei tuloksia.
+  - Nyrkkeily: TheSportsDB:n ilmainen rajapinta päivä kerrallaan (koko kauden haku antaa vain 15 ottelua).
   - The Odds API (/v4/sports/{key}/events, ilmainen) vain varalle, jos oma lähde ei anna sarjan ohjelmaa.
 
 Vikasietoisuus: jokainen sarja omassa try/exceptissä. Jos sarjan haku epäonnistuu, edellisen ajon tieto säilyy
@@ -59,6 +61,9 @@ LEAGUES = {
     "ncaaf": ("NCAA-jenkkifutis", "football", "americanfootball_ncaaf", "football/college-football", None),
     # UFC: ESPN:n tapahtumat (Odds API varalla listaa ottelut yksitellen).
     "ufc": ("UFC", "mma", "mma_mixed_martial_arts", "mma/ufc", None),
+    # ONE ja nyrkkeily (1.5.3, Karli): vain tapahtumat kuten UFC:ssä.
+    "one": ("ONE Championship", "mma", None, None, "one"),
+    "boxing": ("Nyrkkeily", "mma", None, None, "boxing"),
 }
 
 # Joukkueiden nimien yhtenäistys: eri lähteiden nimet -> sisäinen id. Loput hoitaa slug() + vertailu taulukkoon.
@@ -140,19 +145,24 @@ class TeamMap:
         return None
 
 
-def get_json(url, params=None):
+def get_json(url, params=None, pause=PAUSE, busy=5):
+    return json.loads(get_text(url, params, pause, busy))
+
+
+def get_text(url, params=None, pause=PAUSE, busy=5):
+    """[busy] = odotus (s), kun lähteen pyyntöraja tuli vastaan (429)."""
     if params:
         url += ("&" if "?" in url else "?") + urllib.parse.urlencode(params)
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json"})
+    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json, text/calendar;q=0.9, */*;q=0.1"})
     for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                data = json.loads(r.read().decode("utf-8"))
-            time.sleep(PAUSE)
+                data = r.read().decode("utf-8")
+            time.sleep(pause)
             return data
         except urllib.error.HTTPError as e:
             if e.code in (429, 500, 502, 503, 504) and attempt < 2:
-                time.sleep(5 * (attempt + 1))
+                time.sleep((busy if e.code == 429 else 5) * (attempt + 1))
                 continue
             raise
         except (urllib.error.URLError, TimeoutError):
@@ -884,6 +894,118 @@ def euroleague_leaders(comp, tm):
     return [r for r in (leader_list(k, items[k], tm) for k in ("points", "assists", "rebounds")) if r]
 
 
+# ---------------- ONE ja nyrkkeily ----------------
+# Kenttä "find" kertoo sovellukselle, millä ohjelma tunnistetaan TV-oppaasta: lista vaihtoehtoja, joista yhden kaikkien
+# ilmausten on oltava tekstissä. Isolla alkava sana vaaditaan isolla myös tekstissä ("ONE Championship", ei "one championship").
+
+def fight_event(eid, name, start, find, **extra):
+    g = {"id": eid, "commence_time": start, "home_team_id": slug(name), "home_team_name": name,
+         "away_team_id": "", "away_team_name": "", "status": "scheduled", "find": find}
+    g.update({k: v for k, v in extra.items() if v})
+    return g
+
+
+ONE_ICS = "https://calendar.onefc.com/ONE-Championship-events.ics"
+
+
+def ics_events(text):
+    """Kalenterin tapahtumat: [{kenttä: arvo}]. Jatkorivit alkavat välilyönnillä tai sarkaimella."""
+    out, cur = [], None
+    for line in re.sub(r"\r?\n[ \t]", "", text).splitlines():
+        if line == "BEGIN:VEVENT":
+            cur = {}
+        elif line == "END:VEVENT":
+            if cur is not None:
+                out.append(cur)
+            cur = None
+        elif cur is not None and ":" in line:
+            key, val = line.split(":", 1)
+            val = re.sub(r"\\([,;\\])", r"\1", re.sub(r"\\[nN]", "\n", val)).strip()
+            cur.setdefault(key.split(";")[0].upper(), val)
+    return out
+
+
+def one_find(name):
+    find = [[x] for x in ("ONE Friday Fights", "ONE Fight Night", "ONE Samurai") if x.lower() in name.lower()]
+    m = re.search(r"Inner Circle (\d+)", name, re.I)
+    if m:
+        find.append([f"Inner Circle {m.group(1)}"])
+    return (find or [[" ".join(re.findall(r"\w+", name))]]) + [["ONE Championship"]]
+
+
+def one_games(text=None):
+    text = text if text is not None else get_text(ONE_ICS)
+    if "BEGIN:VCALENDAR" not in text:
+        raise ValueError("ONE: vastaus ei ole kalenteri")
+    out = []
+    for e in ics_events(text):
+        # Ajat ovat UTC:tä; sekunnit ovat kalenterin sisäistä kohinaa (11:30:34).
+        m = re.match(r"^(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)\d\dZ$", e.get("DTSTART", ""))
+        name = re.sub(r"\s+", " ", e.get("SUMMARY", "")).strip()
+        if not m or not name:
+            continue
+        y, mo, d, h, mi = m.groups()
+        # Oma tunniste nimestä ja päivästä, jotta siirretty kellonaika päivittää saman tapahtuman.
+        out.append(fight_event(f"one-{y}{mo}{d}-{slug(name)}", name, f"{y}-{mo}-{d}T{h}:{mi}:00Z", one_find(name),
+                               venue=re.sub(r"\s+", " ", e.get("LOCATION", "")).strip(),
+                               status="postponed" if e.get("STATUS", "").upper() == "CANCELLED" else None))
+    if not out:
+        raise ValueError("ONE: kalenterissa ei ole tapahtumia")
+    return out
+
+
+TSDB = "https://www.thesportsdb.com/api/v1/json/123/eventsday.php"  # julkinen ilmainen avain, 30 pyyntöä/min, 3 ottelua/pv
+BOXING_DAYS = 100
+SUFFIX = {"jr", "sr", "ii", "iii", "iv"}
+
+
+def surname(s):
+    w = [x for x in re.findall(r"[\w'’-]+", s) if x.lower() not in SUFFIX]
+    return w[-1] if w else s.strip()
+
+
+def boxing_winner(text, names):
+    """Voittaja TheSportsDB:n vapaasta tulostekstistä; None, jos se ei ole yksiselitteinen."""
+    t = norm_name(text)
+    hits = []
+    for n in names:
+        s = re.escape(norm_name(surname(n)))
+        m = re.search(rf"\b{s}\b((?:(?!\b(?:was|were|got|lost|loses|not)\b).){{0,40}}?)\b(?:(?:won|wins|retained|retains|defended|defends)|(?:knocked out|knocks out|edged|outscored|defeated|defeats|beat|beats|def|stopped|stops|outpointed|outpoints)(?! by))\b", t)
+        if m and not any(norm_name(surname(o)) in m.group(1).split() for o in names if o != n):
+            hits.append(n)
+    return hits[0] if len(hits) == 1 else None
+
+
+def boxing_games(events):
+    """(ohjelma, päättyneet) TheSportsDB:n tapahtumista."""
+    upcoming, results = [], []
+    for e in events:
+        name, day = (e.get("strEvent") or "").strip(), e.get("dateEvent") or ""
+        if not name or not re.match(r"^\d{4}-\d\d-\d\d$", day):
+            continue
+        # Kellonaika tulee lähteeseen usein vasta lähempänä: 00:00 tarkoittaa, ettei sitä tiedetä (tbc).
+        at = iso(e.get("strTimestamp"))
+        tbc = not at or (e.get("strTime") or "00:00:00")[:5] == "00:00"
+        pair = re.split(r"\s+vs?\.?\s+", name, maxsplit=1, flags=re.I)
+        find = [[surname(x).lower() for x in pair]] if len(pair) == 2 else [[" ".join(re.findall(r"\w+", name))]]
+        winner = boxing_winner(e.get("strResult") or "", pair) if len(pair) == 2 else None
+        done = bool(winner) or (e.get("strStatus") or "").upper() in ("FT", "AOT", "MATCH FINISHED", "FINISHED")
+        off = (e.get("strPostponed") or "").lower() == "yes" or (e.get("strStatus") or "").upper() in ("CANC", "PST", "CANCELLED", "POSTPONED")
+        g = fight_event(f"box-{e.get('idEvent')}", name, f"{day}T20:00:00Z" if tbc else at, find, tbc=tbc, winner=winner,
+                        venue=", ".join(x for x in ((e.get("strVenue") or "").strip(), (e.get("strCity") or "").split(",")[0].strip()) if x),
+                        status="postponed" if off else "final" if done else None)
+        (results if g["status"] == "final" else upcoming).append(g)
+    return upcoming, results
+
+
+def boxing_events(start, days):
+    out = []
+    for i in range(days):
+        d = (start + dt.timedelta(days=i)).strftime("%Y-%m-%d")
+        out += get_json(TSDB, {"d": d, "l": "4445"}, pause=2.5, busy=60).get("events") or []
+    return out
+
+
 # ---------------- kokoaminen ----------------
 
 def ts(g):
@@ -923,13 +1045,21 @@ def build_league(lid, prev, full):
     prev_done = {g.get("id") for g in prev.get("results") or []}
     pending = [g for g in prev_sched if g.get("id") not in prev_done and ts(g) <= now_s
                and ts(g) >= (now - dt.timedelta(days=3)).strftime("%Y-%m-%dT%H:%M:%SZ")]
-    upcoming, results, own_ok = None, [], False
+    upcoming, results, own_ok, replace = None, [], False, False
     try:
         if special in ("liiga", "E", "U", "korisliiga"):
             if full or pending or not prev_sched:
                 upcoming, results = liiga_games(tm) if special == "liiga" else korisliiga_games(tm) if special == "korisliiga" \
                     else euroleague_games(special, tm)
                 own_ok = True; sources.append({"liiga": "liiga.fi-games", "korisliiga": "basket.fi-games"}.get(special, "euroleague-games"))
+        elif special == "one":
+            # Yksi pieni tiedosto: haetaan joka ajossa kokonaan, jotta siirrot ja perumiset näkyvät heti.
+            upcoming = one_games(); own_ok = replace = True; sources.append("onefc-kalenteri")
+        elif special == "boxing":
+            # Koko ohjelma viikoittain; muulloin lähipäivät (kellonajat, siirrot ja tulokset).
+            wide = full or not prev_sched
+            upcoming, results = boxing_games(boxing_events(now - dt.timedelta(days=3), 3 + BOXING_DAYS if wide else 7))
+            own_ok = True; sources.append("thesportsdb" + ("-full" if wide else ""))
         elif espn:
             many = espn.startswith(("basketball/mens-college", "football/college"))
             day0 = (now - dt.timedelta(days=2)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -966,7 +1096,7 @@ def build_league(lid, prev, full):
     except Exception as e:  # noqa: BLE001
         errors.append(f"schedule: {e}")
 
-    if not full and prev_sched:
+    if not full and prev_sched and not replace:
         # Kevyt ajo: aiempi ohjelma säilyy; haetut tiedot päivittävät samat ottelut (id).
         new = {g["id"]: g for g in upcoming or []}
         upcoming = [new.pop(g["id"], g) for g in prev_sched] + list(new.values())
